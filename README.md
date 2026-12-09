@@ -16,27 +16,25 @@ Instead of manually dragging and dropping `.wowsreplay` files into your browser 
 ---
 
 ## How to Install
-1. Download **`InkPads_0.1.2_x64-setup.exe`** (or the latest version) from the [**Releases**](https://github.com/the-mongols/InkPads-Desktop/releases/latest) page.
+1. Download **`InkPads_0.1.3_x64-setup.exe`** (or the latest version) from the [**Releases**](https://github.com/the-mongols/InkPads-Desktop/releases/latest) page.
 2. Double-click the `.exe` to run the installer.
    - *Note:* Because early builds are not yet Authenticode-signed, Windows SmartScreen may show *"Windows protected your PC"*. Click **More info → Run anyway** to continue.
 3. Launch **InkPads** from your Start Menu.
 
-*(For modpacks / silent install: `InkPads_0.1.2_x64-setup.exe /S`)*
+*(For modpacks / silent install: `InkPads_0.1.3_x64-setup.exe /S`)*
 
 ---
 
 ## How to Use
-1. **Link Your Wargaming Account:**
+1. **Sign In with Wargaming:**
    - **InkPads is officially approved by Wargaming for the community and complies with all OpenID authentication processes.**
-   - Right-click the **InkPads** icon in your Windows system tray (bottom-right near the clock).
-   - Hover over **Link WG Account** and choose your region (**North America (NA)**, **Europe (EU)**, or **Asia (ASIA)**).
-   - Sign in with Wargaming OpenID in your browser—the InkPads window will automatically log in and link your clan to the background watcher.
+   - Sign in directly inside the InkPads window **or** right-click the **InkPads** icon in your Windows system tray → **Link WG Account** → choose your region (**NA**, **EU**, or **ASIA**). Both automatically link your account to the background replay watcher.
 2. **Verify Your WoWS Folder (Optional):**
-   - InkPads auto-detects common install paths like `C:\Games\World_of_Warships\replays` and Steam.
-   - If your game is installed somewhere custom, right-click the tray icon → **Select WoWS Folder...** and pick your `World_of_Warships` or `replays` folder.
-3. **Play Clan Battles:**
-   - You can close the InkPads window anytime—it stays active in the system tray.
-   - Right-click the tray icon to see your current status (`Watcher: Watching`, `Account: [CLAN] Name`), **Pause / Resume Watcher**, **Check for Updates**, **Sign Out**, or **Quit InkPads**.
+   - InkPads auto-detects common install paths across drives (WGC, Steam `libraryfolders.vdf`, and Epic).
+   - If your game is installed somewhere custom, click the folder icon in the top bar (or right-click the tray icon → **Select WoWS Folder...**) and pick your `World_of_Warships` or `replays` folder.
+3. **Play Clan Battles & Stay Updated:**
+   - You can close the InkPads window anytime—it minimizes to the system tray and keeps watching (with automatic retries for early-quit replays and a 24h catch-up scan on startup).
+   - Use the top title bar (or tray menu) to monitor watcher status, pause/resume, or install new desktop updates directly inside the app.
 
 ---
 

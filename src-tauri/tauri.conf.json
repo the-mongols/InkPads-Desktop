@@ -1,14 +1,14 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "InkPads",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "identifier": "dev.pages.inkpads.desktop",
   "build": {
     "frontendDist": "https://inkpads.pages.dev/",
     "devUrl": "https://inkpads.pages.dev/"
   },
   "app": {
-    "withGlobalTauri": false,
+    "withGlobalTauri": true,
     "windows": [
       {
         "title": "InkPads",
@@ -18,7 +18,8 @@
         "minHeight": 640,
         "resizable": true,
         "maximized": true,
-        "center": true
+        "center": true,
+        "decorations": false
       }
     ],
     "security": {

@@ -3,12 +3,17 @@ use crate::replay::probe_replay_header;
 use crate::uploader::{UploadError, UploadOutcome, UploaderClient};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use tauri::Emitter;
 use tokio::sync::{mpsc, RwLock};
 use tracing::{error, info, warn};
+
+const RETRY_DELAYS_SECS: [u64; 4] = [45, 120, 300, 600];
+const STARTUP_SCAN_MAX_AGE_SECS: u64 = 24 * 60 * 60;
+const STARTUP_SCAN_LIMIT: usize = 25;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WatcherStatus {
@@ -39,12 +44,79 @@ fn is_eligible_replay(path: &Path) -> bool {
     lower.ends_with(".wowsreplay") && lower != "temp.wowsreplay"
 }
 
+/// Scans `dir` (up to depth 2 for versioned replay folders) for recent `.wowsreplay` files.
+fn collect_recent_replays(dir: &Path) -> Vec<PathBuf> {
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(STARTUP_SCAN_MAX_AGE_SECS))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
+
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() && is_eligible_replay(&p) {
+            if let Ok(meta) = entry.metadata() {
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                if mtime >= cutoff {
+                    found.push((mtime, p));
+                }
+            }
+        } else if p.is_dir() {
+            if let Ok(sub_entries) = std::fs::read_dir(&p) {
+                for sub in sub_entries.flatten() {
+                    let sp = sub.path();
+                    if sp.is_file() && is_eligible_replay(&sp) {
+                        if let Ok(meta) = sub.metadata() {
+                            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                            if mtime >= cutoff {
+                                found.push((mtime, sp));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Newest first, capped so startup scans never spike I/O on massive archives.
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found
+        .into_iter()
+        .take(STARTUP_SCAN_LIMIT)
+        .map(|(_, p)| p)
+        .collect()
+}
+
+fn spawn_catchup_scan(dir: Option<PathBuf>, fs_tx: mpsc::Sender<PathBuf>) {
+    let Some(target) = dir else {
+        return;
+    };
+    if !target.exists() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let files = tokio::task::spawn_blocking(move || collect_recent_replays(&target))
+            .await
+            .unwrap_or_default();
+        if !files.is_empty() {
+            info!(count = files.len(), "Catch-up scan queued recent replays");
+        }
+        for path in files {
+            if fs_tx.send(path).await.is_err() {
+                break;
+            }
+        }
+    });
+}
+
 /// Waits until file size and mtime stabilize (and the game releases its write lock).
 async fn wait_for_stabilization(path: &Path) -> Option<u64> {
     let mut prev_len: Option<u64> = None;
     let mut prev_mtime: Option<SystemTime> = None;
 
-    for _ in 0..10 {
+    for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let Ok(meta) = tokio::fs::metadata(path).await else {
             return None;
@@ -69,20 +141,56 @@ async fn wait_for_stabilization(path: &Path) -> Option<u64> {
     None
 }
 
+async fn publish_event(app: &tauri::AppHandle, status: &Arc<RwLock<WatcherStatus>>, msg: String) {
+    let snapshot = {
+        let mut st = status.write().await;
+        st.last_event = Some(msg);
+        st.clone()
+    };
+    let _ = app.emit("inkpads://status-changed", &snapshot);
+    crate::refresh_tray_ui(app).await;
+}
+
+fn schedule_retry(
+    path: PathBuf,
+    retry_counts: Arc<RwLock<HashMap<PathBuf, u8>>>,
+    fs_tx: mpsc::Sender<PathBuf>,
+) -> Option<u64> {
+    tauri::async_runtime::spawn(async move {
+        let delay_secs = {
+            let mut counts = retry_counts.write().await;
+            let count = counts.get(&path).copied().unwrap_or(0);
+            if (count as usize) >= RETRY_DELAYS_SECS.len() {
+                return;
+            }
+            counts.insert(path.clone(), count + 1);
+            RETRY_DELAYS_SECS[count as usize]
+        };
+        info!(file = %path.display(), delay_secs, "Scheduled replay retry");
+        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+        let _ = fs_tx.send(path).await;
+    });
+    None
+}
+
 pub fn spawn_watcher(
+    app: tauri::AppHandle,
     status: Arc<RwLock<WatcherStatus>>,
     token_slot: Arc<RwLock<Option<String>>>,
     mut dir_rx: mpsc::Receiver<Option<PathBuf>>,
+    mut requeue_rx: mpsc::Receiver<()>,
     initial_dir: Option<PathBuf>,
 ) {
     tauri::async_runtime::spawn(async move {
         let uploader = Arc::new(UploaderClient::new());
         let processed = Arc::new(RwLock::new(HashSet::<(PathBuf, u64)>::new()));
         let in_flight = Arc::new(RwLock::new(HashSet::<PathBuf>::new()));
+        let pending_unlinked = Arc::new(RwLock::new(Vec::<PathBuf>::new()));
+        let retry_counts = Arc::new(RwLock::new(HashMap::<PathBuf, u8>::new()));
         let (fs_tx, mut fs_rx) = mpsc::channel::<PathBuf>(128);
 
         let mut watcher: Option<RecommendedWatcher> = None;
-        let current_dir = initial_dir;
+        let mut current_dir = initial_dir;
 
         let configure_watcher = |dir: Option<PathBuf>,
                                  watcher_slot: &mut Option<RecommendedWatcher>,
@@ -125,30 +233,61 @@ pub fn spawn_watcher(
 
         configure_watcher(current_dir.clone(), &mut watcher, &fs_tx);
         {
-            let mut st = status.write().await;
-            st.replays_dir = current_dir.as_ref().map(|p| p.display().to_string());
-            st.state = if watcher.is_some() {
-                if st.paused {
-                    "Paused".to_string()
+            let snapshot = {
+                let mut st = status.write().await;
+                st.replays_dir = current_dir.as_ref().map(|p| p.display().to_string());
+                st.state = if watcher.is_some() {
+                    if st.paused {
+                        "Paused".to_string()
+                    } else {
+                        "Watching".to_string()
+                    }
                 } else {
-                    "Watching".to_string()
-                }
-            } else {
-                "WoWS Folder Not Found".to_string()
+                    "WoWS Folder Not Found".to_string()
+                };
+                st.clone()
             };
+            let _ = app.emit("inkpads://status-changed", &snapshot);
+        }
+
+        if !status.read().await.paused && token_slot.read().await.is_some() {
+            spawn_catchup_scan(current_dir.clone(), fs_tx.clone());
         }
 
         loop {
             tokio::select! {
                 Some(new_dir) = dir_rx.recv() => {
+                    current_dir = new_dir.clone();
                     configure_watcher(new_dir.clone(), &mut watcher, &fs_tx);
-                    let mut st = status.write().await;
-                    st.replays_dir = new_dir.as_ref().map(|p| p.display().to_string());
-                    st.state = if watcher.is_some() {
-                        if st.paused { "Paused".to_string() } else { "Watching".to_string() }
-                    } else {
-                        "WoWS Folder Not Found".to_string()
+                    let snapshot = {
+                        let mut st = status.write().await;
+                        st.replays_dir = new_dir.as_ref().map(|p| p.display().to_string());
+                        st.state = if watcher.is_some() {
+                            if st.paused { "Paused".to_string() } else { "Watching".to_string() }
+                        } else {
+                            "WoWS Folder Not Found".to_string()
+                        };
+                        st.clone()
                     };
+                    let _ = app.emit("inkpads://status-changed", &snapshot);
+                    if !snapshot.paused && token_slot.read().await.is_some() {
+                        spawn_catchup_scan(current_dir.clone(), fs_tx.clone());
+                    }
+                }
+                Some(_) = requeue_rx.recv() => {
+                    if status.read().await.paused {
+                        continue;
+                    }
+                    let queued = {
+                        let mut pending = pending_unlinked.write().await;
+                        std::mem::take(&mut *pending)
+                    };
+                    for p in queued {
+                        let _ = fs_tx.send(p).await;
+                    }
+                    if token_slot.read().await.is_some() {
+                        spawn_catchup_scan(current_dir.clone(), fs_tx.clone());
+                    }
                 }
                 Some(path) = fs_rx.recv() => {
                     if status.read().await.paused {
@@ -160,11 +299,15 @@ pub fn spawn_watcher(
                             continue;
                         }
                     }
+                    let app_clone = app.clone();
                     let status_clone = Arc::clone(&status);
                     let uploader_clone = Arc::clone(&uploader);
                     let processed_clone = Arc::clone(&processed);
                     let in_flight_clone = Arc::clone(&in_flight);
+                    let pending_unlinked_clone = Arc::clone(&pending_unlinked);
+                    let retry_counts_clone = Arc::clone(&retry_counts);
                     let token_clone = Arc::clone(&token_slot);
+                    let fs_tx_clone = fs_tx.clone();
 
                     tauri::async_runtime::spawn(async move {
                         let size = wait_for_stabilization(&path).await;
@@ -197,53 +340,131 @@ pub fn spawn_watcher(
                             }
                         };
 
-                        processed_clone.write().await.insert((path.clone(), size));
+                        // Non-Clan-Battle replays can be marked processed immediately (0 network calls).
+                        if !probe.is_clan_battle {
+                            processed_clone.write().await.insert((path.clone(), size));
+                            info!(match_type = %probe.match_type, file = %probe.filename, "Ignored local non-CB match");
+                            return;
+                        }
 
                         let token = token_clone.read().await.clone();
-                        if probe.is_clan_battle && token.is_none() {
+                        if token.is_none() {
+                            {
+                                let mut pending = pending_unlinked_clone.write().await;
+                                if !pending.contains(&path) {
+                                    if pending.len() >= 200 {
+                                        pending.remove(0);
+                                    }
+                                    pending.push(path.clone());
+                                }
+                            }
                             let msg = format!(
-                                "Clan Battle detected ({}) — link WG Account in tray to upload",
+                                "Clan Battle detected ({}) — sign in to upload",
                                 probe.filename
                             );
                             info!(event = %msg);
-                            status_clone.write().await.last_event = Some(msg);
+                            publish_event(&app_clone, &status_clone, msg).await;
                             return;
                         }
 
                         // Stagger Clan Battle preflight calls (1–4s) so caller & backup don't burst simultaneously.
-                        if probe.is_clan_battle {
-                            let jitter_ms = 1000 + (uuid::Uuid::new_v4().as_u128() % 3000) as u64;
-                            tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
-                        }
+                        let jitter_ms = 1000 + (uuid::Uuid::new_v4().as_u128() % 3000) as u64;
+                        tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+
                         match uploader_clone
                             .process_replay(&path, &probe, token.as_deref())
                             .await
                         {
-                            Ok(outcome) => {
-                                let msg = match outcome {
-                                    UploadOutcome::SkippedNonCb(r) => r,
-                                    UploadOutcome::SkippedDuplicate(r) => format!("Duplicate skipped: {r}"),
-                                    UploadOutcome::WinStatsRecorded => {
-                                        format!("CB Win stats recorded: {}", probe.filename)
+                            Ok(outcome) => match outcome {
+                                UploadOutcome::SkippedNonCb(r) => {
+                                    processed_clone.write().await.insert((path.clone(), size));
+                                    retry_counts_clone.write().await.remove(&path);
+                                    info!(reason = %r, file = %probe.filename, "Skipped replay");
+                                }
+                                UploadOutcome::SkippedDuplicate(r) => {
+                                    processed_clone.write().await.insert((path.clone(), size));
+                                    retry_counts_clone.write().await.remove(&path);
+                                    let msg = format!("Duplicate skipped: {}", probe.filename);
+                                    info!(reason = %r, event = %msg);
+                                    publish_event(&app_clone, &status_clone, msg).await;
+                                }
+                                UploadOutcome::WinStatsRecorded => {
+                                    processed_clone.write().await.insert((path.clone(), size));
+                                    retry_counts_clone.write().await.remove(&path);
+                                    let msg = format!("CB Win stats recorded: {}", probe.filename);
+                                    info!(event = %msg);
+                                    publish_event(&app_clone, &status_clone, msg).await;
+                                }
+                                UploadOutcome::UploadedForRender { action } => {
+                                    processed_clone.write().await.insert((path.clone(), size));
+                                    retry_counts_clone.write().await.remove(&path);
+                                    let msg = format!("Queued ({action}): {}", probe.filename);
+                                    info!(event = %msg);
+                                    publish_event(&app_clone, &status_clone, msg).await;
+                                }
+                                UploadOutcome::PendingOutcome(reason) => {
+                                    let attempts = retry_counts_clone
+                                        .read()
+                                        .await
+                                        .get(&path)
+                                        .copied()
+                                        .unwrap_or(0);
+                                    if (attempts as usize) < RETRY_DELAYS_SECS.len() {
+                                        schedule_retry(
+                                            path.clone(),
+                                            Arc::clone(&retry_counts_clone),
+                                            fs_tx_clone.clone(),
+                                        );
+                                        let msg = format!(
+                                            "Match in progress ({}) — retrying soon",
+                                            probe.filename
+                                        );
+                                        info!(reason = %reason, event = %msg);
+                                        publish_event(&app_clone, &status_clone, msg).await;
+                                    } else {
+                                        processed_clone.write().await.insert((path.clone(), size));
+                                        retry_counts_clone.write().await.remove(&path);
+                                        let msg = format!(
+                                            "Outcome still unresolved after retries: {}",
+                                            probe.filename
+                                        );
+                                        warn!(reason = %reason, event = %msg);
+                                        publish_event(&app_clone, &status_clone, msg).await;
                                     }
-                                    UploadOutcome::UploadedForRender { action } => {
-                                        format!("Queued ({action}): {}", probe.filename)
-                                    }
-                                };
-                                info!(event = %msg);
-                                status_clone.write().await.last_event = Some(msg);
-                            }
+                                }
+                            },
                             Err(UploadError::Unauthorized) => {
                                 warn!("Session token expired (401); clearing stored credential");
                                 clear_session_token();
                                 *token_clone.write().await = None;
-                                let mut st = status_clone.write().await;
-                                st.linked_account = None;
-                                st.last_event = Some("Session expired — please re-link WG account".to_string());
+                                {
+                                    let mut pending = pending_unlinked_clone.write().await;
+                                    if !pending.contains(&path) {
+                                        pending.push(path.clone());
+                                    }
+                                }
+                                let snapshot = {
+                                    let mut st = status_clone.write().await;
+                                    st.linked_account = None;
+                                    st.last_event = Some("Session expired — please sign in again".to_string());
+                                    st.clone()
+                                };
+                                let _ = app_clone.emit("inkpads://status-changed", &snapshot);
+                                crate::refresh_tray_ui(&app_clone).await;
                             }
                             Err(e) => {
                                 error!(file = %probe.filename, error = %e, "Replay upload failed");
-                                status_clone.write().await.last_event = Some(format!("Upload error: {e}"));
+                                schedule_retry(
+                                    path.clone(),
+                                    Arc::clone(&retry_counts_clone),
+                                    fs_tx_clone.clone(),
+                                );
+                                publish_event(
+                                    &app_clone,
+                                    &status_clone,
+                                    format!("Upload retry queued ({}): {e}", probe.filename),
+                                )
+                                .await;
                             }
                         }
                     });

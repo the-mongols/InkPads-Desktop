@@ -5,11 +5,11 @@ use keyring::Entry;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, RwLock};
 use tracing::{info, warn};
 use url::Url;
 use uuid::Uuid;
@@ -57,6 +57,7 @@ pub async fn start_loopback_login(
     token_slot: Arc<RwLock<Option<String>>>,
     config: Arc<RwLock<AppConfig>>,
     status: Arc<RwLock<WatcherStatus>>,
+    requeue_tx: mpsc::Sender<()>,
 ) -> Result<(), String> {
     let safe_region = match region {
         "eu" | "asia" => region,
@@ -123,16 +124,19 @@ pub async fn start_loopback_login(
             let _ = save_config(&cfg);
         }
         let label = format_account_label(Some(&nickname), clan.as_deref());
-        {
+        let snapshot = {
             let mut st = status.write().await;
             st.linked_account = label.clone();
             st.last_event = Some(match label {
                 Some(ref l) => format!("Linked WG account: {l}"),
                 None => "Linked WG account".to_string(),
             });
-        }
+            st.clone()
+        };
         info!(account = ?label, "Linked WG account");
+        let _ = app.emit("inkpads://status-changed", &snapshot);
         refresh_tray_ui(&app).await;
+        let _ = requeue_tx.try_send(());
 
         // Sync the WebView's HttpOnly session cookie so the UI logs in automatically.
         if let Some(win) = app.get_webview_window("main") {

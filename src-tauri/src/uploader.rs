@@ -2,6 +2,7 @@ use crate::replay::ReplayProbe;
 use reqwest::multipart;
 use serde::Deserialize;
 use std::path::Path;
+use std::time::Duration;
 use tokio::fs;
 use tracing::{info, warn};
 
@@ -16,14 +17,16 @@ struct PreflightResponse {
 struct PreflightResult {
     client_id: Option<String>,
     action: String,
+    match_type: Option<String>,
     reason: Option<String>,
     matched_arena_id: Option<String>,
     arena_id: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UploadOutcome {
     SkippedNonCb(String),
+    PendingOutcome(String),
     SkippedDuplicate(String),
     WinStatsRecorded,
     UploadedForRender { action: String },
@@ -44,6 +47,18 @@ impl std::fmt::Display for UploadError {
     }
 }
 
+fn is_retryable_skip(item: &PreflightResult) -> bool {
+    if item.match_type.as_deref() != Some("clan_battle") {
+        return false;
+    }
+    let reason_lower = item
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    reason_lower.contains("unresolved") || reason_lower.contains("incomplete")
+}
+
 pub struct UploaderClient {
     http: reqwest::Client,
     base_url: String,
@@ -52,7 +67,9 @@ pub struct UploaderClient {
 impl UploaderClient {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
-            .user_agent("InkPads-Desktop/0.1.0")
+            .user_agent(concat!("InkPads-Desktop/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
             .build()
             .expect("failed to build reqwest client");
         Self {
@@ -116,11 +133,26 @@ impl UploaderClient {
         };
 
         match item.action.as_str() {
-            "NON_CB_SKIP" => Ok(UploadOutcome::SkippedNonCb(
-                item.reason.unwrap_or_else(|| "Non-Clan Battle".to_string()),
+            "NON_CB_SKIP" => {
+                if is_retryable_skip(&item) {
+                    Ok(UploadOutcome::PendingOutcome(
+                        item.reason.unwrap_or_else(|| {
+                            "Match outcome unresolved; scheduled retry".to_string()
+                        }),
+                    ))
+                } else {
+                    Ok(UploadOutcome::SkippedNonCb(
+                        item.reason.unwrap_or_else(|| "Non-Clan Battle".to_string()),
+                    ))
+                }
+            }
+            "RETRY_PENDING" => Ok(UploadOutcome::PendingOutcome(
+                item.reason
+                    .unwrap_or_else(|| "Match awaiting ladder verification".to_string()),
             )),
             "DUPLICATE_SKIP" => Ok(UploadOutcome::SkippedDuplicate(
-                item.reason.unwrap_or_else(|| "Duplicate perspective".to_string()),
+                item.reason
+                    .unwrap_or_else(|| "Duplicate perspective".to_string()),
             )),
             "WIN_STATS_ONLY" => {
                 // Golden Invariant 1: 0 bytes uploaded for Clan Battle victories.
@@ -128,7 +160,10 @@ impl UploaderClient {
                 Ok(UploadOutcome::WinStatsRecorded)
             }
             "NEW_LOSS_UPLOAD" | "DUAL_UPGRADE_READY" | "WIN_TEMP_BUFFER" => {
-                let arena_id = item.matched_arena_id.or(item.arena_id).or_else(|| probe.arena_id.clone());
+                let arena_id = item
+                    .matched_arena_id
+                    .or(item.arena_id)
+                    .or_else(|| probe.arena_id.clone());
                 self.upload_binary(path, &probe.filename, arena_id.as_deref(), bearer_token)
                     .await?;
                 Ok(UploadOutcome::UploadedForRender {
@@ -137,7 +172,9 @@ impl UploaderClient {
             }
             other => {
                 warn!(action = %other, "Unknown preflight action; skipping upload");
-                Ok(UploadOutcome::SkippedNonCb(format!("Unknown action: {other}")))
+                Ok(UploadOutcome::SkippedNonCb(format!(
+                    "Unknown action: {other}"
+                )))
             }
         }
     }
@@ -181,10 +218,53 @@ impl UploaderClient {
         if !res.status().is_success() {
             let status = res.status();
             let text = res.text().await.unwrap_or_default();
-            return Err(UploadError::Message(format!("Ingest HTTP {status}: {text}")));
+            return Err(UploadError::Message(format!(
+                "Ingest HTTP {status}: {text}"
+            )));
         }
 
         info!(file = %filename, "Uploaded replay binary to batch-ingest");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_retryable_early_quit_from_permanent_skip() {
+        let unresolved_cb = PreflightResult {
+            client_id: Some("x".to_string()),
+            action: "NON_CB_SKIP".to_string(),
+            match_type: Some("clan_battle".to_string()),
+            reason: Some(
+                "Match outcome unresolved (incomplete replay) and not yet verified in clan ladder history."
+                    .to_string(),
+            ),
+            matched_arena_id: None,
+            arena_id: None,
+        };
+        assert!(is_retryable_skip(&unresolved_cb));
+
+        let draw_cb = PreflightResult {
+            client_id: Some("x".to_string()),
+            action: "NON_CB_SKIP".to_string(),
+            match_type: Some("clan_battle".to_string()),
+            reason: Some("Draw match ignored (no verified win/loss outcome).".to_string()),
+            matched_arena_id: None,
+            arena_id: None,
+        };
+        assert!(!is_retryable_skip(&draw_cb));
+
+        let prior_season = PreflightResult {
+            client_id: Some("x".to_string()),
+            action: "NON_CB_SKIP".to_string(),
+            match_type: Some("clan_battle".to_string()),
+            reason: Some("Prior-season replay skipped".to_string()),
+            matched_arena_id: None,
+            arena_id: None,
+        };
+        assert!(!is_retryable_skip(&prior_season));
     }
 }
