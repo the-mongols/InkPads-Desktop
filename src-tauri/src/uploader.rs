@@ -28,8 +28,8 @@ pub enum UploadOutcome {
     SkippedNonCb(String),
     PendingOutcome(String),
     SkippedDuplicate(String),
-    WinStatsRecorded,
-    UploadedForRender { action: String },
+    WinStatsRecorded { arena_id: Option<String> },
+    UploadedForRender { action: String, arena_id: Option<String> },
 }
 
 #[derive(Debug)]
@@ -72,10 +72,11 @@ impl UploaderClient {
             .timeout(Duration::from_secs(60))
             .build()
             .expect("failed to build reqwest client");
-        Self {
-            http,
-            base_url: INKPADS_BASE_URL.to_string(),
-        }
+        let base_url = std::env::var("INKPADS_API_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| INKPADS_BASE_URL.to_string());
+        Self { http, base_url }
     }
 
     /// Executes the two-phase preflight handshake and only uploads `.wowsreplay` binaries
@@ -157,7 +158,11 @@ impl UploaderClient {
             "WIN_STATS_ONLY" => {
                 // Golden Invariant 1: 0 bytes uploaded for Clan Battle victories.
                 info!(file = %probe.filename, "Clan Battle win stats recorded (0 bytes uploaded)");
-                Ok(UploadOutcome::WinStatsRecorded)
+                let arena_id = item
+                    .matched_arena_id
+                    .or(item.arena_id)
+                    .or_else(|| probe.arena_id.clone());
+                Ok(UploadOutcome::WinStatsRecorded { arena_id })
             }
             "NEW_LOSS_UPLOAD" | "DUAL_UPGRADE_READY" | "WIN_TEMP_BUFFER" => {
                 let arena_id = item
@@ -168,6 +173,7 @@ impl UploaderClient {
                     .await?;
                 Ok(UploadOutcome::UploadedForRender {
                     action: item.action,
+                    arena_id,
                 })
             }
             other => {
@@ -224,6 +230,37 @@ impl UploaderClient {
         }
 
         info!(file = %filename, "Uploaded replay binary to batch-ingest");
+        Ok(())
+    }
+
+    pub async fn send_zen_match_event(
+        &self,
+        payload: serde_json::Value,
+        bearer_token: Option<&str>,
+    ) -> Result<(), UploadError> {
+        let url = format!("{}/api/zen/match-event", self.base_url);
+        let mut req = self.http.post(&url).json(&payload);
+        if let Some(tok) = bearer_token {
+            req = req.bearer_auth(tok);
+        }
+
+        let res = req
+            .send()
+            .await
+            .map_err(|e| UploadError::Message(format!("Zen match-event request failed: {e}")))?;
+
+        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(UploadError::Unauthorized);
+        }
+
+        if !res.status().is_success() {
+            let status = res.status();
+            let text = res.text().await.unwrap_or_default();
+            return Err(UploadError::Message(format!(
+                "Zen match-event HTTP {status}: {text}"
+            )));
+        }
+
         Ok(())
     }
 }

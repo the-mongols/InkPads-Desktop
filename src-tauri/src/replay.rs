@@ -34,6 +34,35 @@ pub struct ReplayProbe {
     pub clan_id: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArenaRosterPlayer {
+    pub id: i64,
+    pub name: String,
+    pub ship_id: i64,
+    pub clan: String,
+    pub relation: i64,
+    pub is_merc: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TempArenaInfo {
+    pub date_time: String,
+    pub map_name: String,
+    pub match_group: String,
+    pub game_type: String,
+    pub scenario: String,
+    pub player_name: String,
+    pub player_vehicle: String,
+    pub friendly_clan: String,
+    pub enemy_clan: String,
+    pub enemy_clan_majority_count: usize,
+    pub fingerprint: String,
+    pub match_type: String,
+    pub is_clan_battle: bool,
+    pub friendly_players: Vec<ArenaRosterPlayer>,
+    pub enemy_players: Vec<ArenaRosterPlayer>,
+}
+
 /// Strictly mirrors `ReplayParser.isSpectator` in `apps/web/src/core/ReplayParser.js`
 /// and `apps/worker/src/replay_parser.js`.
 pub fn is_spectator(v: &Value) -> bool {
@@ -81,63 +110,74 @@ fn value_as_id_string(v: &Value, keys: &[&str]) -> Option<String> {
     None
 }
 
-fn most_common_clan(vehicles: &[&Value]) -> String {
+fn most_common_clan(vehicles: &[&Value]) -> (String, usize) {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for v in vehicles {
         if let Some(clan) = v.get("clan").and_then(Value::as_str) {
-            let trimmed = clan.trim();
+            let trimmed = clan.trim().to_ascii_uppercase();
             if !trimmed.is_empty() {
-                *counts.entry(trimmed.to_string()).or_insert(0) += 1;
+                *counts.entry(trimmed).or_insert(0) += 1;
             }
         }
     }
     counts
         .into_iter()
         .max_by_key(|(_, count)| *count)
-        .map(|(clan, _)| clan)
         .unwrap_or_default()
 }
 
-/// Reads only the 12-byte header + JSON metadata block from a `.wowsreplay` file.
-pub fn probe_replay_header(path: &Path) -> Result<ReplayProbe, String> {
-    let mut file = File::open(path).map_err(|e| format!("Failed to open replay: {e}"))?;
-    let file_size = file
-        .metadata()
-        .map_err(|e| format!("Failed to stat replay: {e}"))?
-        .len();
+struct ParsedArenaMeta {
+    vehicles: Vec<Value>,
+    date_time: String,
+    fingerprint: String,
+    player_name: String,
+    friendly_clan: String,
+    enemy_clan: String,
+    enemy_clan_majority_count: usize,
+    match_group: String,
+    game_type: String,
+    scenario: String,
+    match_type: String,
+    is_clan_battle: bool,
+    map_name: String,
+    player_vehicle: String,
+    arena_id: Option<String>,
+    player_team: i64,
+    result: String,
+    friendly_players: Vec<ArenaRosterPlayer>,
+    enemy_players: Vec<ArenaRosterPlayer>,
+}
 
-    if file_size < 12 {
-        return Err("Replay file too small (< 12 bytes)".to_string());
-    }
+fn to_roster_players(vehicles: &[&Value], majority_clan: &str, check_merc: bool) -> Vec<ArenaRosterPlayer> {
+    vehicles
+        .iter()
+        .map(|v| {
+            let clan = v
+                .get("clan")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            let is_merc = check_merc
+                && !majority_clan.is_empty()
+                && !clan.eq_ignore_ascii_case(majority_clan);
+            ArenaRosterPlayer {
+                id: v.get("id").and_then(Value::as_i64).unwrap_or(0),
+                name: v
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                ship_id: v.get("shipId").and_then(Value::as_i64).unwrap_or(0),
+                clan,
+                relation: v.get("relation").and_then(Value::as_i64).unwrap_or(-1),
+                is_merc,
+            }
+        })
+        .collect()
+}
 
-    let mut header = [0u8; 12];
-    file.read_exact(&mut header)
-        .map_err(|e| format!("Failed to read 12-byte header: {e}"))?;
-
-    if header[0..4] != REPLAY_MAGIC {
-        return Err("Invalid replay file: Magic number mismatch".to_string());
-    }
-
-    let meta_len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
-    if meta_len == 0 || meta_len > MAX_HEADER_JSON_BYTES || (12 + meta_len as u64) > file_size {
-        return Err(format!("Invalid replay JSON header length: {meta_len}"));
-    }
-
-    file.seek(SeekFrom::Start(12))
-        .map_err(|e| format!("Failed to seek to JSON header: {e}"))?;
-    let mut json_buf = vec![0u8; meta_len];
-    file.read_exact(&mut json_buf)
-        .map_err(|e| format!("Failed to read JSON header: {e}"))?;
-
-    let meta: Value =
-        serde_json::from_slice(&json_buf).map_err(|e| format!("Invalid replay JSON: {e}"))?;
-
-    let filename = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("replay.wowsreplay")
-        .to_string();
-
+fn parse_arena_metadata(meta: &Value) -> ParsedArenaMeta {
     let vehicles = meta
         .get("vehicles")
         .and_then(Value::as_array)
@@ -157,18 +197,21 @@ pub fn probe_replay_header(path: &Path) -> Result<ReplayProbe, String> {
         .collect::<Vec<_>>()
         .join(",");
 
-    let date_time = value_as_str(&meta, &["dateTime", "date_time"]).to_string();
+    let date_time = value_as_str(meta, &["dateTime", "date_time"]).to_string();
     let fingerprint = format!("{date_time}_{ids_joined}");
 
-    let player_name = value_as_str(&meta, &["playerName", "player_name"]).to_string();
-    let mut friendly_clan = value_as_str(&meta, &["playerClan", "player_clan"]).to_string();
+    let player_name = value_as_str(meta, &["playerName", "player_name"]).to_string();
+    let mut friendly_clan = value_as_str(meta, &["playerClan", "player_clan"])
+        .trim()
+        .to_ascii_uppercase();
 
     if friendly_clan.is_empty() && !player_name.is_empty() {
         for v in &combatants {
             if v.get("name").and_then(Value::as_str) == Some(player_name.as_str()) {
                 if let Some(c) = v.get("clan").and_then(Value::as_str) {
-                    if !c.is_empty() {
-                        friendly_clan = c.to_string();
+                    let trimmed = c.trim();
+                    if !trimmed.is_empty() {
+                        friendly_clan = trimmed.to_ascii_uppercase();
                         break;
                     }
                 }
@@ -188,13 +231,13 @@ pub fn probe_replay_header(path: &Path) -> Result<ReplayProbe, String> {
         .collect();
 
     if friendly_clan.is_empty() && !friendly_vehicles.is_empty() {
-        friendly_clan = most_common_clan(&friendly_vehicles);
+        friendly_clan = most_common_clan(&friendly_vehicles).0;
     }
-    let enemy_clan = most_common_clan(&enemy_vehicles);
+    let (enemy_clan, enemy_clan_majority_count) = most_common_clan(&enemy_vehicles);
 
-    let match_group = value_as_str(&meta, &["matchGroup", "match_group"]).to_string();
-    let game_type = value_as_str(&meta, &["gameType", "game_type"]).to_string();
-    let scenario = value_as_str(&meta, &["scenarioConfig", "scenario", "gameLogic"]).to_string();
+    let match_group = value_as_str(meta, &["matchGroup", "match_group"]).to_string();
+    let game_type = value_as_str(meta, &["gameType", "game_type"]).to_string();
+    let scenario = value_as_str(meta, &["scenarioConfig", "scenario", "gameLogic"]).to_string();
 
     let match_group_lower = match_group.to_ascii_lowercase();
     let game_type_upper = game_type.to_ascii_uppercase();
@@ -251,9 +294,9 @@ pub fn probe_replay_header(path: &Path) -> Result<ReplayProbe, String> {
     }
     .to_string();
 
-    let map_name = value_as_str(&meta, &["mapDisplayName", "mapName"]).to_string();
-    let player_vehicle = value_as_str(&meta, &["playerVehicle", "player_vehicle"]).to_string();
-    let arena_id = value_as_id_string(&meta, &["arenaUniqueID", "arenaId", "arena_id"]);
+    let map_name = value_as_str(meta, &["mapDisplayName", "mapName"]).to_string();
+    let player_vehicle = value_as_str(meta, &["playerVehicle", "player_vehicle"]).to_string();
+    let arena_id = value_as_id_string(meta, &["arenaUniqueID", "arenaId", "arena_id"]);
     let player_team = meta
         .get("playerTeam")
         .and_then(Value::as_i64)
@@ -271,33 +314,132 @@ pub fn probe_replay_header(path: &Path) -> Result<ReplayProbe, String> {
         .unwrap_or("unknown")
         .to_ascii_lowercase();
 
-    let uploader_name = if player_name.is_empty() {
+    let majority_tag = if enemy_clan_majority_count >= 4 {
+        enemy_clan.as_str()
+    } else {
+        ""
+    };
+    let friendly_players = to_roster_players(&friendly_vehicles, &friendly_clan, true);
+    let enemy_players = to_roster_players(&enemy_vehicles, majority_tag, !majority_tag.is_empty());
+
+    ParsedArenaMeta {
+        vehicles,
+        date_time,
+        fingerprint,
+        player_name,
+        friendly_clan,
+        enemy_clan,
+        enemy_clan_majority_count,
+        match_group,
+        game_type,
+        scenario,
+        match_type,
+        is_clan_battle,
+        map_name,
+        player_vehicle,
+        arena_id,
+        player_team,
+        result,
+        friendly_players,
+        enemy_players,
+    }
+}
+
+/// Parses WoWS's live `tempArenaInfo.json` file with the same CB-only and spectator/scrim guards.
+pub fn parse_temp_arena_info(path: &Path) -> Result<TempArenaInfo, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read tempArenaInfo.json: {e}"))?;
+    let meta: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid tempArenaInfo.json JSON: {e}"))?;
+    let parsed = parse_arena_metadata(&meta);
+
+    Ok(TempArenaInfo {
+        date_time: parsed.date_time,
+        map_name: parsed.map_name,
+        match_group: parsed.match_group,
+        game_type: parsed.game_type,
+        scenario: parsed.scenario,
+        player_name: parsed.player_name,
+        player_vehicle: parsed.player_vehicle,
+        friendly_clan: parsed.friendly_clan,
+        enemy_clan: parsed.enemy_clan,
+        enemy_clan_majority_count: parsed.enemy_clan_majority_count,
+        fingerprint: parsed.fingerprint,
+        match_type: parsed.match_type,
+        is_clan_battle: parsed.is_clan_battle,
+        friendly_players: parsed.friendly_players,
+        enemy_players: parsed.enemy_players,
+    })
+}
+
+/// Reads only the 12-byte header + JSON metadata block from a `.wowsreplay` file.
+pub fn probe_replay_header(path: &Path) -> Result<ReplayProbe, String> {
+    let mut file = File::open(path).map_err(|e| format!("Failed to open replay: {e}"))?;
+    let file_size = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat replay: {e}"))?
+        .len();
+
+    if file_size < 12 {
+        return Err("Replay file too small (< 12 bytes)".to_string());
+    }
+
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header)
+        .map_err(|e| format!("Failed to read 12-byte header: {e}"))?;
+
+    if header[0..4] != REPLAY_MAGIC {
+        return Err("Invalid replay file: Magic number mismatch".to_string());
+    }
+
+    let meta_len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    if meta_len == 0 || meta_len > MAX_HEADER_JSON_BYTES || (12 + meta_len as u64) > file_size {
+        return Err(format!("Invalid replay JSON header length: {meta_len}"));
+    }
+
+    file.seek(SeekFrom::Start(12))
+        .map_err(|e| format!("Failed to seek to JSON header: {e}"))?;
+    let mut json_buf = vec![0u8; meta_len];
+    file.read_exact(&mut json_buf)
+        .map_err(|e| format!("Failed to read JSON header: {e}"))?;
+
+    let meta: Value =
+        serde_json::from_slice(&json_buf).map_err(|e| format!("Invalid replay JSON: {e}"))?;
+
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("replay.wowsreplay")
+        .to_string();
+
+    let parsed = parse_arena_metadata(&meta);
+    let uploader_name = if parsed.player_name.is_empty() {
         "Teammate".to_string()
     } else {
-        player_name.clone()
+        parsed.player_name.clone()
     };
 
     Ok(ReplayProbe {
-        client_id: format!("desktop_{fingerprint}_{filename}"),
+        client_id: format!("desktop_{}_{filename}", parsed.fingerprint),
         filename,
         file_size,
-        date_time,
-        map_name,
-        match_group,
-        game_type,
-        scenario: scenario.clone(),
-        scenario_config: scenario,
-        player_name,
-        player_vehicle,
-        vehicles,
-        arena_id,
-        friendly_clan,
-        enemy_clan,
-        player_team,
-        result,
-        fingerprint,
-        match_type,
-        is_clan_battle,
+        date_time: parsed.date_time,
+        map_name: parsed.map_name,
+        match_group: parsed.match_group,
+        game_type: parsed.game_type,
+        scenario: parsed.scenario.clone(),
+        scenario_config: parsed.scenario,
+        player_name: parsed.player_name,
+        player_vehicle: parsed.player_vehicle,
+        vehicles: parsed.vehicles,
+        arena_id: parsed.arena_id,
+        friendly_clan: parsed.friendly_clan,
+        enemy_clan: parsed.enemy_clan,
+        player_team: parsed.player_team,
+        result: parsed.result,
+        fingerprint: parsed.fingerprint,
+        match_type: parsed.match_type,
+        is_clan_battle: parsed.is_clan_battle,
         uploader_name,
         clan_id: 0,
     })
@@ -363,5 +505,39 @@ mod tests {
 
         assert!(!probe.is_clan_battle);
         assert_eq!(probe.match_type, "scrim");
+    }
+
+    #[test]
+    fn parses_temp_arena_info_with_majority_clan_and_mercs() {
+        let json = r#"{
+            "dateTime": "26.12.2026 20:00:00",
+            "matchGroup": "clan",
+            "gameType": "ClanBattle",
+            "mapDisplayName": "Northern Waters",
+            "playerName": "CaptA",
+            "playerClan": "KITED",
+            "vehicles": [
+                {"id": 1, "name": "CaptA", "clan": "KITED", "relation": 0, "shipId": 1001},
+                {"id": 10, "name": "E1", "clan": "STUCK", "relation": 2, "shipId": 2001},
+                {"id": 11, "name": "E2", "clan": "STUCK", "relation": 2, "shipId": 2002},
+                {"id": 12, "name": "E3", "clan": "STUCK", "relation": 2, "shipId": 2003},
+                {"id": 13, "name": "E4", "clan": "STUCK", "relation": 2, "shipId": 2004},
+                {"id": 14, "name": "E5", "clan": "OTHER", "relation": 2, "shipId": 2005},
+                {"id": 99, "name": "Spec", "clan": "SPEC", "relation": 3, "shipId": 0}
+            ]
+        }"#;
+        let id = Uuid::new_v4().simple();
+        let path = std::env::temp_dir().join(format!("inkpads_temp_arena_{id}.json"));
+        std::fs::write(&path, json).unwrap();
+        let info = parse_temp_arena_info(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(info.is_clan_battle);
+        assert_eq!(info.map_name, "Northern Waters");
+        assert_eq!(info.enemy_clan, "STUCK");
+        assert_eq!(info.enemy_clan_majority_count, 4);
+        assert_eq!(info.enemy_players.len(), 5);
+        assert!(!info.enemy_players[0].is_merc);
+        assert!(info.enemy_players[4].is_merc);
     }
 }

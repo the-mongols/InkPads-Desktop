@@ -1,5 +1,5 @@
 use crate::auth::clear_session_token;
-use crate::replay::probe_replay_header;
+use crate::replay::{parse_temp_arena_info, probe_replay_header};
 use crate::uploader::{UploadError, UploadOutcome, UploaderClient};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
@@ -42,6 +42,58 @@ fn is_eligible_replay(path: &Path) -> bool {
     };
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".wowsreplay") && lower != "temp.wowsreplay"
+}
+
+fn is_temp_arena_info(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.eq_ignore_ascii_case("tempArenaInfo.json")
+}
+
+#[derive(Debug, Clone)]
+enum TempArenaEvent {
+    Updated(PathBuf),
+    Removed(PathBuf),
+}
+
+fn find_existing_temp_arena_info(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() && is_temp_arena_info(&p) {
+            return Some(p);
+        }
+        if p.is_dir() {
+            if let Ok(sub_entries) = std::fs::read_dir(&p) {
+                for sub in sub_entries.flatten() {
+                    let sp = sub.path();
+                    if sp.is_file() && is_temp_arena_info(&sp) {
+                        return Some(sp);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn spawn_temp_arena_check(dir: Option<PathBuf>, temp_tx: mpsc::Sender<TempArenaEvent>) {
+    let Some(target) = dir else {
+        return;
+    };
+    if !target.exists() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let found = tokio::task::spawn_blocking(move || find_existing_temp_arena_info(&target))
+            .await
+            .ok()
+            .flatten();
+        if let Some(path) = found {
+            let _ = temp_tx.send(TempArenaEvent::Updated(path)).await;
+        }
+    });
 }
 
 /// Scans `dir` (up to depth 2 for versioned replay folders) for recent `.wowsreplay` files.
@@ -187,14 +239,17 @@ pub fn spawn_watcher(
         let in_flight = Arc::new(RwLock::new(HashSet::<PathBuf>::new()));
         let pending_unlinked = Arc::new(RwLock::new(Vec::<PathBuf>::new()));
         let retry_counts = Arc::new(RwLock::new(HashMap::<PathBuf, u8>::new()));
+        let active_temp_arena = Arc::new(RwLock::new(Option::<(PathBuf, String)>::None));
         let (fs_tx, mut fs_rx) = mpsc::channel::<PathBuf>(128);
+        let (temp_tx, mut temp_rx) = mpsc::channel::<TempArenaEvent>(64);
 
         let mut watcher: Option<RecommendedWatcher> = None;
         let mut current_dir = initial_dir;
 
         let configure_watcher = |dir: Option<PathBuf>,
                                  watcher_slot: &mut Option<RecommendedWatcher>,
-                                 fs_tx: &mpsc::Sender<PathBuf>| {
+                                 fs_tx: &mpsc::Sender<PathBuf>,
+                                 temp_tx: &mpsc::Sender<TempArenaEvent>| {
             *watcher_slot = None;
             let Some(ref target) = dir else {
                 return;
@@ -203,6 +258,7 @@ pub fn spawn_watcher(
                 return;
             }
             let tx = fs_tx.clone();
+            let t_tx = temp_tx.clone();
             match notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
                 if let Ok(event) = res {
                     if matches!(
@@ -212,6 +268,14 @@ pub fn spawn_watcher(
                         for p in event.paths {
                             if is_eligible_replay(&p) {
                                 let _ = tx.try_send(p);
+                            } else if is_temp_arena_info(&p) {
+                                let _ = t_tx.try_send(TempArenaEvent::Updated(p));
+                            }
+                        }
+                    } else if matches!(event.kind, EventKind::Remove(_)) {
+                        for p in event.paths {
+                            if is_temp_arena_info(&p) {
+                                let _ = t_tx.try_send(TempArenaEvent::Removed(p));
                             }
                         }
                     }
@@ -231,7 +295,7 @@ pub fn spawn_watcher(
             }
         };
 
-        configure_watcher(current_dir.clone(), &mut watcher, &fs_tx);
+        configure_watcher(current_dir.clone(), &mut watcher, &fs_tx, &temp_tx);
         {
             let snapshot = {
                 let mut st = status.write().await;
@@ -252,13 +316,14 @@ pub fn spawn_watcher(
 
         if !status.read().await.paused && token_slot.read().await.is_some() {
             spawn_catchup_scan(current_dir.clone(), fs_tx.clone());
+            spawn_temp_arena_check(current_dir.clone(), temp_tx.clone());
         }
 
         loop {
             tokio::select! {
                 Some(new_dir) = dir_rx.recv() => {
                     current_dir = new_dir.clone();
-                    configure_watcher(new_dir.clone(), &mut watcher, &fs_tx);
+                    configure_watcher(new_dir.clone(), &mut watcher, &fs_tx, &temp_tx);
                     let snapshot = {
                         let mut st = status.write().await;
                         st.replays_dir = new_dir.as_ref().map(|p| p.display().to_string());
@@ -272,6 +337,7 @@ pub fn spawn_watcher(
                     let _ = app.emit("inkpads://status-changed", &snapshot);
                     if !snapshot.paused && token_slot.read().await.is_some() {
                         spawn_catchup_scan(current_dir.clone(), fs_tx.clone());
+                        spawn_temp_arena_check(current_dir.clone(), temp_tx.clone());
                     }
                 }
                 Some(_) = requeue_rx.recv() => {
@@ -287,6 +353,113 @@ pub fn spawn_watcher(
                     }
                     if token_slot.read().await.is_some() {
                         spawn_catchup_scan(current_dir.clone(), fs_tx.clone());
+                        spawn_temp_arena_check(current_dir.clone(), temp_tx.clone());
+                    }
+                }
+                Some(temp_ev) = temp_rx.recv() => {
+                    if status.read().await.paused {
+                        continue;
+                    }
+                    let token = token_slot.read().await.clone();
+                    match temp_ev {
+                        TempArenaEvent::Updated(path) => {
+                            let uploader_clone = Arc::clone(&uploader);
+                            let active_clone = Arc::clone(&active_temp_arena);
+                            let app_clone = app.clone();
+                            let status_clone = Arc::clone(&status);
+                            let token_slot_clone = Arc::clone(&token_slot);
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                if !path.exists() {
+                                    return;
+                                }
+                                let parsed = match tokio::task::spawn_blocking({
+                                    let p = path.clone();
+                                    move || parse_temp_arena_info(&p)
+                                }).await {
+                                    Ok(Ok(info)) => info,
+                                    Ok(Err(e)) => {
+                                        warn!(file = %path.display(), error = %e, "Failed to parse tempArenaInfo.json");
+                                        return;
+                                    }
+                                    Err(_) => return,
+                                };
+
+                                // Strict Clan-Battles-only + zero-resource scrim/training guard
+                                if !parsed.is_clan_battle {
+                                    info!(match_type = %parsed.match_type, "Ignored non-CB tempArenaInfo.json");
+                                    return;
+                                }
+
+                                {
+                                    let mut guard = active_clone.write().await;
+                                    if let Some((_, ref prev_fp)) = *guard {
+                                        if prev_fp == &parsed.fingerprint {
+                                            return;
+                                        }
+                                    }
+                                    *guard = Some((path.clone(), parsed.fingerprint.clone()));
+                                }
+
+                                let _ = app_clone.emit("inkpads://temp-arena-detected", &parsed);
+                                let msg = format!("CB Match Loaded: {} vs [{}]", parsed.map_name, parsed.enemy_clan);
+                                publish_event(&app_clone, &status_clone, msg).await;
+
+                                if let Some(tok) = token {
+                                    let payload = serde_json::json!({
+                                        "event": "match_start",
+                                        "fingerprint": parsed.fingerprint,
+                                        "map_name": parsed.map_name,
+                                        "date_time": parsed.date_time,
+                                        "friendly_clan": parsed.friendly_clan,
+                                        "enemy_clan": parsed.enemy_clan,
+                                        "enemy_clan_majority_count": parsed.enemy_clan_majority_count,
+                                        "friendly_players": parsed.friendly_players,
+                                        "enemy_players": parsed.enemy_players
+                                    });
+                                    if let Err(UploadError::Unauthorized) = uploader_clone.send_zen_match_event(payload, Some(&tok)).await {
+                                        clear_session_token();
+                                        *token_slot_clone.write().await = None;
+                                    }
+                                }
+                            });
+                        }
+                        TempArenaEvent::Removed(path) => {
+                            let uploader_clone = Arc::clone(&uploader);
+                            let active_clone = Arc::clone(&active_temp_arena);
+                            let app_clone = app.clone();
+                            let status_clone = Arc::clone(&status);
+                            let token_slot_clone = Arc::clone(&token_slot);
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                if path.exists() {
+                                    return;
+                                }
+                                let cleared_fp = {
+                                    let mut guard = active_clone.write().await;
+                                    match guard.take() {
+                                        Some((_, fp)) => Some(fp),
+                                        None => None,
+                                    }
+                                };
+                                let Some(fp) = cleared_fp else {
+                                    return;
+                                };
+                                let _ = app_clone.emit("inkpads://temp-arena-cleared", serde_json::json!({ "fingerprint": fp }));
+                                publish_event(&app_clone, &status_clone, "CB Match Ended — awaiting replay".to_string()).await;
+
+                                if let Some(tok) = token {
+                                    let payload = serde_json::json!({
+                                        "event": "match_end",
+                                        "fingerprint": fp
+                                    });
+                                    if let Err(UploadError::Unauthorized) = uploader_clone.send_zen_match_event(payload, Some(&tok)).await {
+                                        clear_session_token();
+                                        *token_slot_clone.write().await = None;
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
                 Some(path) = fs_rx.recv() => {
@@ -388,19 +561,38 @@ pub fn spawn_watcher(
                                     info!(reason = %r, event = %msg);
                                     publish_event(&app_clone, &status_clone, msg).await;
                                 }
-                                UploadOutcome::WinStatsRecorded => {
+                                UploadOutcome::WinStatsRecorded { arena_id } => {
                                     processed_clone.write().await.insert((path.clone(), size));
                                     retry_counts_clone.write().await.remove(&path);
                                     let msg = format!("CB Win stats recorded: {}", probe.filename);
                                     info!(event = %msg);
                                     publish_event(&app_clone, &status_clone, msg).await;
+                                    let _ = uploader_clone.send_zen_match_event(serde_json::json!({
+                                        "event": "replay_processed",
+                                        "arena_id": arena_id,
+                                        "fingerprint": probe.fingerprint,
+                                        "map_name": probe.map_name,
+                                        "enemy_clan": probe.enemy_clan,
+                                        "action": "WIN_STATS_ONLY",
+                                        "team_win": true
+                                    }), token.as_deref()).await;
                                 }
-                                UploadOutcome::UploadedForRender { action } => {
+                                UploadOutcome::UploadedForRender { action, arena_id } => {
                                     processed_clone.write().await.insert((path.clone(), size));
                                     retry_counts_clone.write().await.remove(&path);
                                     let msg = format!("Queued ({action}): {}", probe.filename);
                                     info!(event = %msg);
                                     publish_event(&app_clone, &status_clone, msg).await;
+                                    let team_win = action == "WIN_TEMP_BUFFER";
+                                    let _ = uploader_clone.send_zen_match_event(serde_json::json!({
+                                        "event": "replay_processed",
+                                        "arena_id": arena_id,
+                                        "fingerprint": probe.fingerprint,
+                                        "map_name": probe.map_name,
+                                        "enemy_clan": probe.enemy_clan,
+                                        "action": action,
+                                        "team_win": team_win
+                                    }), token.as_deref()).await;
                                 }
                                 UploadOutcome::PendingOutcome(reason) => {
                                     let attempts = retry_counts_clone

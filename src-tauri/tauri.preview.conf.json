@@ -1,0 +1,6 @@
+{
+  "build": {
+    "devUrl": "https://preview.inkpads.pages.dev/",
+    "frontendDist": "https://preview.inkpads.pages.dev/"
+  }
+}

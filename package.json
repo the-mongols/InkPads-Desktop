@@ -5,6 +5,7 @@
   "description": "InkPads Desktop Companion — Clan Battles Replay Watcher",
   "scripts": {
     "dev": "tauri dev",
+    "dev:preview": "node -e \"const r=require('child_process').spawnSync('npx',['tauri','dev','--no-watch','--config','src-tauri/tauri.preview.conf.json'],{stdio:'inherit',shell:true,env:{...process.env,INKPADS_API_URL:'https://preview.inkpads.pages.dev'}});process.exit(r.status??1)\"",
     "build": "tauri build",
     "tauri": "tauri"
   },
